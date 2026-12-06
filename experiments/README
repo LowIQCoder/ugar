@@ -2,8 +2,8 @@
 
 The five method notebooks score defects in archived code responses from
 MBPP, HumanEval, HumanEval-Java, and Defects4J. Each probe is trained and
-evaluated independently on each benchmark. Notebook 6 evaluates the
-uncertainty-guided agent loop with SAPLMA and UQ Head.
+evaluated independently on each benchmark. Choose the model and methods
+in the setup cells of the agent notebooks. Both default to all five methods.
 
 ## Setup
 
@@ -26,6 +26,67 @@ Code. To use unquantized weights, change the notebook to
 `TraceStore(quantize=False)` and allow memory for the full model.
 [Llama 3.1 8B Instruct](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct)
 
+### Choose a model and methods
+
+In notebook 6 or 7, edit `model` and `methods` in the setup cell, then
+run the notebook. The trace store collects the features needed by the
+selected methods. The same configuration works for standalone detector
+evaluation.
+
+```python
+from src import model_loader
+from src.evaluation import TraceStore, evaluate_methods
+from src.methods import required_features
+
+model = model_loader.ModelConfig(quantize=True)
+methods = ("UQ Head", "SAPLMA")
+store = TraceStore(model=model, features=required_features(methods))
+results = evaluate_methods(store, "mbpp", methods)
+```
+
+Use `model = model_loader.qwen_model()` for the Qwen GGUF checkpoint, or pass a
+Hugging Face repository ID or local checkpoint directory to
+`ModelConfig`. Use `quantize=False` for CPU inference and pin a
+checkpoint revision for reproducible trace caches. For Qwen2.5 Coder
+1.5B Instruct on CUDA, set `dtype=torch.bfloat16`. Its FP16 run
+produced non-finite trace features. Replaying the archive
+requires access to the original Llama tokenizer to validate its labels,
+including when you select another model. Choices for
+`methods` are `"Lookback Lens"`, `"UQ Head"`, `"ICR Probe"`,
+`"SAPLMA"`, and `"HaloScope"`.
+
+Compatible models are decoder-only causal language models with a fast
+tokenizer. Attention-based probes also need decoder layers that expose
+eager attention. Each probe fits on the selected checkpoint's features,
+and the trace cache separates checkpoints, precision, and feature sets.
+
+### Qwen3-30B-A3B Q4_K_M
+
+Select `model_loader.qwen_model()` in the setup cell of notebook 6 or 7.
+Install the optional GGUF reader and allow at least 83 GB free for the
+first run. The notebooks default to `E:\UGAR-models` when E: is available
+on Windows. Set `QWEN_CACHE_DIR` before starting Jupyter or VS Code to
+override the path, or pass a path to `qwen_model(cache_dir=...)`.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install gguf==0.19.0
+$env:QWEN_CACHE_DIR = 'E:\UGAR-models'
+```
+
+The loader downloads the official 18.6 GB Q4_K_M checkpoint. It
+dequantizes those weights into FP16 shards one layer at a time so
+Transformers can expose the attention and hidden states used by the
+probes. Accelerate places weights on GPU, CPU, and disk according to
+the available capacity. The defaults budget up to 5 GiB for CUDA
+weights and 12 GiB for CPU weights. Disk offload can make a run slow.
+[Official Qwen checkpoint](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/blob/main/Qwen3-30B-A3B-Q4_K_M.gguf)
+
+The notebooks use the same checkpoint for generation and trace
+extraction, with thinking mode disabled. The archive's Llama token
+labels are mapped onto Qwen tokens by character overlap. Each notebook
+fits its probes and thresholds using Qwen's separate trace cache.
+The saved experiment results are from the Llama notebooks.
+
 ## Run the notebooks
 
 | Notebook | Contents |
@@ -36,7 +97,8 @@ Code. To use unquantized weights, change the notebook to
 | [ICR Probe](03_icr_probe.ipynb) | MLP on layerwise divergence between attention and residual updates |
 | [SAPLMA](04_saplma.ipynb) | MLP on activations from decoder block 28 |
 | [HaloScope](05_haloscope.ipynb) | Weighted SVD and a binary classifier trained on pseudo-labels from block 16 |
-| [Agent review and candidate selection](06_agent_loop.ipynb) | Compare SAPLMA and UQ Head guidance against direct Llama generation |
+| [Review and candidate selection](06_agent_loop.ipynb) | Compare selected estimators with direct generation |
+| [Threshold-guided regeneration](07_agent_threshold.ipynb) | Compare selected estimators as retry gates |
 
 The saved detector outputs use all 1,198 responses in the Llama 3 subset.
 Run all cells to reproduce the tables. Set `pilot = True` for a shorter run
@@ -46,12 +108,12 @@ five detector methods.
 
 ## Agent evaluation
 
-Notebook 6 uses four held-out repair tasks per benchmark. The direct
-baseline sends the original task to Llama. Plain review and line-guided
-review both get the archived draft and one revision round. Candidate
-selection gets the same draft and generates up to three variants in one
-call. The direct and review calls allow 256 new tokens. The candidate
-generation call allows 768.
+The review notebooks use four held-out repair tasks per benchmark. The
+direct baseline sends the original task to the notebook's model. Plain
+review and line-guided review both get the archived draft and one
+revision round. Candidate selection gets the same draft and generates
+up to three variants in one call. The direct and review calls allow 256
+new tokens. The candidate generation call allows 768.
 
 The evaluator applies the same fitted probe to the direct and guided
 outputs. Line-level PR-AUC and F1 use a diff against the canonical
@@ -61,14 +123,26 @@ per-task maximum code-token score of the guided output minus that of the
 direct output. A negative delta means lower estimated uncertainty.
 Python pass counts use archived assertions when Docker checks are enabled.
 
+Each threshold notebook starts all conditions with the same direct
+answer and evaluates UQ Head, SAPLMA, Lookback Lens, ICR Probe, and
+HaloScope. It calibrates a separate threshold for each estimator and
+aggregation on canonical validation answers. The default is the 75th percentile.
+The agent accepts the first answer below the threshold or returns the
+lowest-scoring answer after three attempts. The tables report attempts,
+threshold hits, average initial and final gate scores, uncertainty deltas,
+mean token scores, line-level PR-AUC and F1, and Python pass counts.
+[Threshold experiment](07_agent_threshold.ipynb)
+
 ## Data and evaluation
 
 The pinned companion archive pairs Llama 3 8B Instruct generations with
 canonical solutions and supplies binary token annotations derived from
-diffs. The experiments replay both variants through Llama **3.1** 8B
-Instruct. The extractor checks that the tokenizer reproduces the archived
-IDs before running the model. Some archived failing generations have zero
-positive diff labels and count as clean under the token-level definition.
+diffs. With Llama **3.1** 8B Instruct, the extractor checks that the
+tokenizer reproduces the archived IDs. With another checkpoint, the
+evaluation renders the task in that model's prompt format and maps the
+archived token labels by character overlap. Some archived failing
+generations have zero positive diff labels and count as clean under the
+token-level definition.
 The results measure defect detection on replayed text.
 [Code Hallucination Detection dataset](https://github.com/datapaf/CodeHallucinationDetection/tree/4681508aeec9c7aa491f42308f6090417118a818)
 
@@ -107,9 +181,9 @@ positions. The extractor uses the Transformers checkpoint from the
 requested example.
 
 ```python
-from src.traces import TransformersExtractor
+from src.model_loader import ModelConfig, load_model
 
-extractor = TransformersExtractor.from_pretrained()
+extractor = load_model(ModelConfig(quantize=True), features={"saplma"})
 reply = extractor.generate("Who are you?", max_new_tokens=256)
 trace = extractor("Who are you?", reply)
 hidden = extractor.hidden_states("Who are you?", reply, layers=(-2, -1))

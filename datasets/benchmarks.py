@@ -3,7 +3,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
@@ -66,6 +66,33 @@ class Example:
             anchor = end - len(text) if text else start
             line_ids.append(bisect_right(newlines, anchor - 1))
         return boundary, self.labels[boundary:], line_ids
+
+    def retokenize(
+        self,
+        source_tokenizer: PreTrainedTokenizerFast,
+        tokenizer: PreTrainedTokenizerFast,
+        context: str,
+    ) -> Example:
+        _, labels, _ = self.align(source_tokenizer)
+        source = source_tokenizer(
+            self.reply, add_special_tokens=False, return_offsets_mapping=True
+        )
+        target = tokenizer(
+            self.reply, add_special_tokens=False, return_offsets_mapping=True
+        )
+        characters = [IGNORE] * len(self.reply)
+        for (start, end), label in zip(source["offset_mapping"], labels, strict=True):
+            for index in range(start, end):
+                characters[index] = max(characters[index], label)
+        projected = [
+            max(characters[start:end], default=IGNORE)
+            for start, end in target["offset_mapping"]
+        ]
+        prefix = tokenizer.encode(context, add_special_tokens=False)
+        return replace(
+            self, context=context, input_ids=prefix + target["input_ids"],
+            labels=[IGNORE] * len(prefix) + projected,
+        )
 
 
 def archive_path() -> Path:

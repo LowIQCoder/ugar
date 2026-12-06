@@ -1,7 +1,8 @@
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from difflib import SequenceMatcher
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 import re
@@ -25,6 +26,7 @@ from sklearn.metrics import (
 )
 from torch import Tensor
 from tqdm import tqdm
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from datasets.benchmarks import (
     ARCHIVE_REVISION,
@@ -51,18 +53,18 @@ from .agent_loop import (
     rank_lines,
 )
 from .methods import (
-    SAPLMA,
     EpochEstimator,
     UncertaintyEstimator,
-    UncertaintyQuantificationHead,
+    select_methods,
 )
-from .traces import MODEL_ID, MODEL_REVISION, Trace, TransformersExtractor
+from .model_loader import ModelConfig, load_model
+from .traces import (
+    MODEL_ID, MODEL_REVISION, TRACE_FEATURES, Trace, TransformersExtractor,
+    normalize_features,
+)
 
 
-AGENT_METHODS = {
-    "UQ Head": UncertaintyQuantificationHead,
-    "SAPLMA": SAPLMA,
-}
+AGENT_METHODS = select_methods(("UQ Head", "SAPLMA"))
 DIRECT_MODEL = "Direct model"
 LEXEME = re.compile(
     r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|'
@@ -77,32 +79,70 @@ class LabeledTrace(TypedDict):
 
 
 class TraceStore:
-    def __init__(self, quantize: bool = True) -> None:
-        precision = "nf4" if quantize else (
-            "fp16" if torch.cuda.is_available() else "fp32"
+    def __init__(
+        self,
+        quantize: bool = True,
+        *,
+        model: ModelConfig | None = None,
+        features: Collection[str] = TRACE_FEATURES,
+    ) -> None:
+        self.model = model or ModelConfig(quantize=quantize)
+        self.features = normalize_features(features)
+        self.quantize = self.model.quantize
+        root = (self.model.cache_dir or CACHE).expanduser().resolve()
+        if self.model.uses_archive_tokens and self.model.gguf is None:
+            version = MODEL_REVISION[:7]
+        else:
+            identity = repr((
+                self.model.model_id, self.model.checkpoint_revision,
+                self.model.gguf, self.model.enable_thinking,
+            ))
+            version = sha256(identity.encode()).hexdigest()[:20]
+        self.full_cache = (
+            root / "traces-v1" / ARCHIVE_REVISION[:7]
+            / version / self.model.precision
         )
-        self.cache = (
-            CACHE / "traces-v1" / ARCHIVE_REVISION[:7]
-            / MODEL_REVISION[:7] / precision
-        )
-        self.quantize = quantize
+        self.cache = self.full_cache
+        if self.features != TRACE_FEATURES:
+            self.cache = self.cache / "-".join(sorted(self.features))
         self._extractor: TransformersExtractor | None = None
 
     @property
     def extractor(self) -> TransformersExtractor:
         if self._extractor is None:
-            self._extractor = TransformersExtractor.from_pretrained(
-                MODEL_ID, self.quantize
-            )
+            self._extractor = load_model(self.model, features=self.features)
         return self._extractor
+
+    @cached_property
+    def source_tokenizer(self) -> PreTrainedTokenizerFast:
+        return AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+
+    def replay_context(self, example: Example) -> str:
+        if self.model.uses_archive_tokens:
+            return example.context
+        return self.extractor.format_prompt(example.question)
 
     def load(self, example: Example) -> LabeledTrace:
         name = f"{example.idx}-{example.archived_hallucination}.pt"
         path = self.cache / example.benchmark / name
-        if path.exists():
-            return torch.load(path, weights_only=True, map_location="cpu")
+        full_path = self.full_cache / example.benchmark / name
+        for candidate in dict.fromkeys((path, full_path)):
+            if candidate.is_file():
+                result = torch.load(
+                    candidate, weights_only=True, map_location="cpu"
+                )
+                result["trace"] = {
+                    key: value for key, value in result["trace"].items()
+                    if key in self.features
+                }
+                return result
 
         extractor = self.extractor
+        if not self.model.uses_archive_tokens:
+            example = example.retokenize(
+                self.source_tokenizer, extractor.tokenizer,
+                self.replay_context(example),
+            )
         boundary, labels, lines = example.align(extractor.tokenizer)
         result: LabeledTrace = {
             "trace": extractor.extract_ids(example.input_ids, boundary),
@@ -236,6 +276,21 @@ def evaluate(
     return results
 
 
+def evaluate_methods(
+    store: TraceStore,
+    benchmark: str,
+    methods: Sequence[str],
+    limits: Mapping[str, int] | None = None,
+) -> list[dict[str, str | float]]:
+    selected = select_methods(methods)
+    splits = store.load_splits(benchmark, limits)
+    return [
+        {"benchmark": benchmark, "method": name, **row}
+        for name, factory in selected.items()
+        for row in evaluate(factory(), splits)
+    ]
+
+
 def code_tokens(code: str, benchmark: str) -> list[str]:
     if benchmark in PYTHON_BENCHMARKS:
         ignored = {tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER}
@@ -291,12 +346,14 @@ def run_benchmark(
     check_python: bool = True,
     max_candidates: int | None = None,
     *,
+    methods: Sequence[str] = tuple(AGENT_METHODS),
     epochs: int | None = None,
     training_history: list[dict] | None = None,
     uncertainty_results: list[dict] | None = None,
 ) -> list[dict]:
     if max_candidates is not None and not 1 <= max_candidates <= 3:
         raise ValueError("Use between one and three candidates.")
+    selected = select_methods(methods)
     use_python_tests = check_python and benchmark in PYTHON_BENCHMARKS
     tests = python_tests(benchmark) if use_python_tests else {}
 
@@ -315,7 +372,9 @@ def run_benchmark(
         for example in split_examples(load_examples(benchmark))["validation"]
     ]
     estimators = {
-        name: factory(epochs=epochs) for name, factory in AGENT_METHODS.items()
+        name: factory(epochs=epochs) if issubclass(factory, EpochEstimator)
+        else factory()
+        for name, factory in selected.items()
     }
     thresholds = {}
     for name, estimator in estimators.items():
@@ -327,7 +386,7 @@ def run_benchmark(
             thresholds[name] = best_f1_threshold(
                 *aggregate_by_level(validation, scores)["line"]
             )
-        if training_history is not None:
+        if training_history is not None and isinstance(estimator, EpochEstimator):
             training_history.extend(
                 {"benchmark": benchmark, "method": name, **row}
                 for row in estimator.training_history
@@ -381,8 +440,9 @@ def run_benchmark(
             results.append(row)
 
         initial: AgentState = {"task": example.question, "draft": example.reply}
+        context = store.replay_context(example)
         predict = lru_cache(maxsize=8)(
-            partial(_reply_trace, store.extractor, example.context)
+            partial(_reply_trace, store.extractor, context)
         )
         with tracing_context(enabled=False):
             if uncertainty_results is not None:

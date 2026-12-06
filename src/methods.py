@@ -28,6 +28,7 @@ class EpochMetrics(TypedDict):
 
 class UncertaintyEstimator(ABC):
     uses_labels = True
+    required_features: frozenset[str] = frozenset()
 
     @abstractmethod
     def fit(
@@ -54,6 +55,8 @@ def labeled_features(
 
 
 class LookbackLens(UncertaintyEstimator):
+    required_features = frozenset({"lookback"})
+
     def __init__(self) -> None:
         self.classifier = LogisticRegression(max_iter=500)
 
@@ -198,17 +201,20 @@ class _MLPProbe(EpochEstimator):
 
 class ICRProbe(_MLPProbe):
     feature = "icr"
+    required_features = frozenset({feature})
     widths = (128, 64, 32)
 
 
 class SAPLMA(_MLPProbe):
     default_epochs = 3
     feature = "saplma"
+    required_features = frozenset({feature})
     widths = (256, 128, 64)
 
 
 class HaloScope(UncertaintyEstimator):
     uses_labels = False
+    required_features = frozenset({"haloscope"})
 
     def __init__(
         self, rank: int = 5, quantile: float = 0.8, seed: int = 42
@@ -279,6 +285,7 @@ class _TokenHead(nn.Module):
 
 class UncertaintyQuantificationHead(EpochEstimator):
     default_epochs = 10
+    required_features = frozenset({"lookback", "recent_attention"})
     model: _TokenHead
 
     @staticmethod
@@ -338,3 +345,33 @@ class UncertaintyQuantificationHead(EpochEstimator):
             self.model(self._features(trace).unsqueeze(0))[0]
             for trace in traces
         ]
+
+
+METHODS = {
+    "UQ Head": UncertaintyQuantificationHead,
+    "SAPLMA": SAPLMA,
+    "Lookback Lens": LookbackLens,
+    "ICR Probe": ICRProbe,
+    "HaloScope": HaloScope,
+}
+
+
+def select_methods(
+    names: Sequence[str],
+) -> dict[str, type[UncertaintyEstimator]]:
+    if not names or isinstance(names, str) or len(set(names)) != len(names):
+        raise ValueError("Select one or more distinct method names.")
+    unknown = set(names) - METHODS.keys()
+    if unknown:
+        raise ValueError(
+            f"Unknown methods: {', '.join(sorted(unknown))}. "
+            f"Choose from {', '.join(METHODS)}."
+        )
+    return {name: METHODS[name] for name in names}
+
+
+def required_features(names: Sequence[str]) -> frozenset[str]:
+    selected = select_methods(names)
+    return frozenset().union(
+        *(method.required_features for method in selected.values())
+    )

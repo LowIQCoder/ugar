@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from functools import partial
 
 import torch
@@ -7,10 +7,7 @@ from torch.nn import functional as F
 from transformers import (
     AttentionInterface,
     AttentionMaskInterface,
-    AutoModelForCausalLM,
-    AutoTokenizer,
     BatchEncoding,
-    BitsAndBytesConfig,
     PreTrainedModel,
     PreTrainedTokenizerFast,
 )
@@ -20,7 +17,17 @@ from transformers.models.llama.modeling_llama import eager_attention_forward
 MODEL_ID = "meta-llama/Llama-3.1-8B-Instruct"
 MODEL_REVISION = "0e9e39f249a16976918f6564b8830bc894c89659"
 MAX_EAGER_TOKENS = 1024
+ATTENTION_FEATURES = frozenset({"lookback", "recent_attention", "icr"})
+TRACE_FEATURES = ATTENTION_FEATURES | {"saplma", "haloscope"}
+CHUNKED_MODELS = {"llama", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe"}
 type Trace = dict[str, Tensor]
+
+
+def normalize_features(features: Collection[str]) -> frozenset[str]:
+    selected = frozenset(features)
+    if not selected or selected - TRACE_FEATURES:
+        raise ValueError(f"Select features from {sorted(TRACE_FEATURES)}.")
+    return selected
 
 
 def chunked_attention(
@@ -111,11 +118,23 @@ def icr_scores(
 
 class TransformersExtractor:
     def __init__(
-        self, tokenizer: PreTrainedTokenizerFast, model: PreTrainedModel
+        self,
+        tokenizer: PreTrainedTokenizerFast,
+        model: PreTrainedModel,
+        *,
+        features: Collection[str] = TRACE_FEATURES,
+        enable_thinking: bool | None = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.model = model.eval()
-        self.layers = self.model.base_model.layers
+        self.features = normalize_features(features)
+        self.enable_thinking = enable_thinking
+        base = self.model.base_model
+        self.layers = getattr(getattr(base, "decoder", base), "layers", None)
+        if self.layers is None:
+            self.layers = getattr(base, "h", None)
+        if self.layers is None or len(self.layers) == 0:
+            raise ValueError("The model must expose a supported decoder layer stack.")
         self.saplma_layer = max(0, len(self.layers) - 5)
         self.haloscope_layer = (len(self.layers) - 1) // 2
 
@@ -123,43 +142,35 @@ class TransformersExtractor:
     def from_pretrained(
         cls, model_id: str = MODEL_ID, quantize: bool = True
     ) -> "TransformersExtractor":
-        revision = MODEL_REVISION if model_id == MODEL_ID else None
-        tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
-        cuda = torch.cuda.is_available()
-        if quantize and not cuda:
-            raise RuntimeError("Use quantize=False for CPU inference.")
-        options = {}
-        if quantize:
-            options["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.float16,
-                bnb_4bit_use_double_quant=True,
-            )
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            revision=revision,
-            device_map="auto",
-            dtype=torch.float16 if cuda else torch.float32,
-            attn_implementation="eager",
-            **options,
-        )
-        return cls(tokenizer, model)
+        from .model_loader import ModelConfig, load_model
+
+        return load_model(ModelConfig(model_id, quantize=quantize))
 
     def feature_dim(self) -> int:
         return self.model.config.hidden_size
 
     def output_attention(self) -> bool:
-        return True
+        return bool(self.features & ATTENTION_FEATURES)
 
-    def _prompt(self, prompt: str) -> BatchEncoding:
+    def format_prompt(self, prompt: str) -> str:
+        if not self.tokenizer.chat_template:
+            return prompt
+        options = {}
+        if self.enable_thinking is not None:
+            options["enable_thinking"] = self.enable_thinking
         return self.tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
             add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
+            tokenize=False,
+            **options,
+        )
+
+    def _prompt(self, prompt: str) -> BatchEncoding:
+        return self.tokenizer(
+            self.format_prompt(prompt),
+            add_special_tokens=False,
             return_tensors="pt",
-            tokenizer_kwargs={"return_token_type_ids": False},
+            return_token_type_ids=False,
         ).to(self.model.device)
 
     @torch.inference_mode()
@@ -213,7 +224,10 @@ class TransformersExtractor:
             raise ValueError("The prompt and reply must both contain tokens.")
         prompt_end = prompt_length - 1
         query_count = len(input_ids) - prompt_end
-        lookback, recent, icr = [], [], []
+        attention_features = self.features & ATTENTION_FEATURES
+        captured: dict[str, list[Tensor]] = {
+            name: [] for name in sorted(attention_features)
+        }
         hidden: Trace = {}
         current_attention: Tensor | None = None
 
@@ -221,56 +235,93 @@ class TransformersExtractor:
             module: nn.Module, args: tuple, result: tuple[Tensor, Tensor]
         ) -> None:
             nonlocal current_attention
+            if (
+                not isinstance(result, tuple)
+                or len(result) < 2
+                or result[1] is None
+            ):
+                raise RuntimeError("The methods require eager attention.")
             current_attention = result[1][0, :, -query_count:, :]
 
         def capture_layer(
-            index: int, module: nn.Module, args: tuple, result: Tensor
+            index: int,
+            module: nn.Module,
+            args: tuple,
+            kwargs: dict,
+            result: Tensor | tuple,
         ) -> None:
             nonlocal current_attention
-            before = args[0][0]
-            after = result[0]
-            attention = current_attention
-            if attention is None:
-                raise RuntimeError("The model must expose eager attention.")
-            attention = attention.to(after.device)
-            prediction_attention = attention[:, :-1]
-            lookback.append(
-                lookback_ratios(
-                    prediction_attention.float(), prompt_length
-                ).cpu()
+            after = (result if isinstance(result, Tensor) else result[0])[0]
+            if attention_features:
+                if current_attention is None:
+                    raise RuntimeError("The model must expose attention.")
+                attention = current_attention.to(after.device)
+                prediction_attention = attention[:, :-1]
+                if "lookback" in captured:
+                    scores = lookback_ratios(
+                        prediction_attention.float(), prompt_length
+                    )
+                    captured["lookback"].append(scores.cpu())
+                if "recent_attention" in captured:
+                    scores = recent_attention(
+                        prediction_attention, prompt_length
+                    )
+                    captured["recent_attention"].append(scores.float().cpu())
+                if "icr" in captured:
+                    before = (args[0] if args else kwargs["hidden_states"])[0]
+                    scores = icr_scores(
+                        attention[:, 1:], before, after, prompt_length
+                    )
+                    captured["icr"].append(scores.cpu())
+            hidden_dtype = (
+                torch.bfloat16 if after.dtype == torch.bfloat16
+                else torch.float16
             )
-            recent.append(
-                recent_attention(
-                    prediction_attention, prompt_length
-                ).float().cpu()
-            )
-            scores = icr_scores(attention[:, 1:], before, after, prompt_length)
-            icr.append(scores.cpu())
-            if index == self.saplma_layer:
+            if "saplma" in self.features and index == self.saplma_layer:
                 hidden["saplma"] = after[prompt_length:].to(
-                    "cpu", torch.float16
+                    "cpu", hidden_dtype
                 )
-            if index == self.haloscope_layer:
+            if "haloscope" in self.features and index == self.haloscope_layer:
                 hidden["haloscope"] = after[prompt_length:].to(
-                    "cpu", torch.float16
+                    "cpu", hidden_dtype
                 )
             current_attention = None
 
         hooks = []
         options = {}
         original_attention = self.model.config._attn_implementation
-        chunked = len(input_ids) > MAX_EAGER_TOKENS
+        chunked = (
+            bool(attention_features)
+            and self.model.config.model_type in CHUNKED_MODELS
+            and len(input_ids) > MAX_EAGER_TOKENS
+        )
         try:
             if chunked:
                 self.model.set_attn_implementation("ugar_chunked_eager")
                 options["trace_start"] = prompt_end
+            hidden_layers = {
+                self.saplma_layer if "saplma" in self.features else -1,
+                self.haloscope_layer if "haloscope" in self.features else -1,
+            }
             for index, layer in enumerate(self.layers):
-                hooks.append(
-                    layer.self_attn.register_forward_hook(capture_attention)
-                )
-                hooks.append(
-                    layer.register_forward_hook(partial(capture_layer, index))
-                )
+                if attention_features:
+                    attention = next(
+                        (
+                            getattr(layer, name)
+                            for name in ("self_attn", "attn", "attention")
+                            if hasattr(layer, name)
+                        ),
+                        None,
+                    )
+                    if attention is None:
+                        raise ValueError("Decoder self-attention is required.")
+                    hooks.append(
+                        attention.register_forward_hook(capture_attention)
+                    )
+                if attention_features or index in hidden_layers:
+                    hooks.append(layer.register_forward_hook(
+                        partial(capture_layer, index), with_kwargs=True,
+                    ))
             ids = torch.tensor([input_ids], device=self.model.device)
             self.model.base_model(input_ids=ids, use_cache=False, **options)
         finally:
@@ -279,9 +330,11 @@ class TransformersExtractor:
             if chunked:
                 self.model.set_attn_implementation(original_attention)
 
-        return {
-            **hidden,
-            "lookback": torch.cat(lookback, dim=-1),
-            "recent_attention": torch.stack(recent).amax(dim=0),
-            "icr": torch.stack(icr, dim=-1),
-        }
+        for name, values in captured.items():
+            if name == "lookback":
+                hidden[name] = torch.cat(values, dim=-1)
+            elif name == "recent_attention":
+                hidden[name] = torch.stack(values).amax(dim=0)
+            else:
+                hidden[name] = torch.stack(values, dim=-1)
+        return hidden

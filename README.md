@@ -11,14 +11,20 @@ agents.
 Use Python 3.12-3.14 in the project's `.venv` and select the
 **Python (UGAR)** kernel. The default configuration uses an NVIDIA GPU
 and 4-bit Llama 3.1 8B Instruct through Hugging Face Transformers.
-The estimator notebooks evaluate all five uncertainty methods. The agent
-notebook uses SAPLMA and UQ Head, because both expose token-level scores
-needed for line ranking and candidate selection.
+Both agent notebooks run all five uncertainty methods by default. You
+can choose a model and a method subset in their setup cells. The shared
+loader supports Llama, Qwen3-30B-A3B Q4_K_M, and compatible Hugging
+Face checkpoints. [Per-model agent reports](RESULTS.md#all-method-agent-experiments)
+[Choose a model and methods](experiments/README#choose-a-model-and-methods)
 
-The agent experiment compares both workflows with direct Llama generation
-on the same held-out tasks. It reports line-level PR-AUC, F1, and the
-paired uncertainty score delta between each guided output and the direct
-output. [Agent evaluation protocol](experiments/README#agent-evaluation)
+The review and candidate-selection experiments compare selected estimators
+with direct generation from the same model. They report line-level PR-AUC,
+F1, and the paired uncertainty score delta. [Review experiment](experiments/06_agent_loop.ipynb)
+
+The threshold experiment starts with direct generation and compares all
+five estimators as gates for regeneration. It reports average initial
+and final scores for mean, sum, and maximum code-token uncertainty.
+[Threshold experiment](experiments/07_agent_threshold.ipynb)
 
 ## Line-level uncertainty in the agent loop
 
@@ -37,7 +43,7 @@ If no candidate has a usable score, it keeps the current draft.
 
 ```mermaid
 flowchart TD
-    train["Labeled training traces"] --> fit["Fit SAPLMA or UQ Head"]
+    train["Training traces"] --> fit["Fit the selected estimator"]
     draft["Task and current draft"] --> mode{"Choose a workflow"}
     mode -->|Line-guided review| lines["Score draft tokens and rank code lines"]
     fit --> lines
@@ -155,10 +161,12 @@ datasets/
 experiments/
 ├── data_*.ipynb        Dataset examples and split counts
 ├── 01–05 notebooks     One executed notebook per estimator
-├── 06_agent_loop.ipynb  Uncertainty-guided agent review
+├── 06_agent_loop.ipynb       Model-configurable review and candidate selection
+├── 07_agent_threshold.ipynb  Model-configurable threshold-guided regeneration
 ├── test.ipynb          Original model-loading notebook
 └── README              Setup and experiment settings
 src/
+├── model_loader.py     Model loading and checkpoint configuration
 ├── traces.py           Transformers feature extraction
 ├── methods.py          Five estimators with a shared interface
 ├── evaluation.py       Trace caching, benchmark execution, and grading

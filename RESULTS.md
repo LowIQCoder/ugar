@@ -177,3 +177,176 @@ direct-model lines were positive. Interpret PR-AUC with these class
 counts and F1 with the fixed validation threshold. On MBPP, SAPLMA
 candidate selection reduced uncertainty by 0.1339 and passed 2 of 4
 tasks, the same count as direct generation.
+
+## Regeneration with an uncertainty threshold
+
+Notebook 7 starts every condition with the direct-model answer. All five
+estimators test separate mean, sum, and max thresholds calibrated on
+canonical validation answers. Each condition can make up to three
+attempts, including the direct answer. [Executed threshold experiment](experiments/07_agent_threshold.ipynb)
+
+| Method | Gate | Mean attempts | Threshold hits | MBPP passes | HumanEval passes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Direct model | — | 1.00 | — | 2/4 | 1/4 |
+| UQ Head | Mean | 1.75 | 10/16 | 2/4 | 1/4 |
+| UQ Head | Sum | 2.63 | 3/16 | 2/4 | 1/4 |
+| UQ Head | Max | 1.75 | 10/16 | 1/4 | 1/4 |
+| SAPLMA | Mean | 1.56 | 12/16 | 2/4 | 1/4 |
+| SAPLMA | Sum | 2.31 | 6/16 | 2/4 | 1/4 |
+| SAPLMA | Max | 2.00 | 9/16 | 2/4 | 1/4 |
+| Lookback Lens | Mean | 2.19 | 7/16 | 2/4 | 1/4 |
+| Lookback Lens | Sum | 2.63 | 3/16 | 2/4 | 1/4 |
+| Lookback Lens | Max | 2.63 | 3/16 | 2/4 | 1/4 |
+| ICR Probe | Mean | 2.13 | 7/16 | 2/4 | 1/4 |
+| ICR Probe | Sum | 2.63 | 3/16 | 2/4 | 1/4 |
+| ICR Probe | Max | 2.13 | 7/16 | 2/4 | 1/4 |
+| HaloScope | Mean | 1.31 | 14/16 | 2/4 | 1/4 |
+| HaloScope | Sum | 2.50 | 4/16 | 2/4 | 1/4 |
+| HaloScope | Max | 1.56 | 12/16 | 2/4 | 1/4 |
+
+HaloScope's mean gate reached its threshold most often, on 14 of 16 tasks
+with 1.31 attempts per task. Fourteen guided conditions tied direct
+generation at 3 of 8 Python tasks. UQ Head's max gate passed 2 of 8.
+On HumanEval-Java, Lookback Lens's mean gate lowered the average token
+score from 0.2263 to 0.1744. The notebook reports initial and final
+scores, paired deltas, and line-level PR-AUC and F1 for every condition.
+
+### Analysis of threshold-guided regeneration
+
+The mean gate reached its cutoff most often and used the fewest
+attempts when pooled across the five estimators. The 80 runs per gate
+reuse the same 16 tasks with five estimators. Attempt counts include the
+initial direct answer and count each condition's retries, including
+generations shared across conditions.
+
+| Gate | Threshold hits | Mean attempts per task |
+| --- | ---: | ---: |
+| Mean | 50/80 (62.5%) | 1.79 |
+| Sum | 19/80 (23.8%) | 2.54 |
+| Max | 41/80 (51.3%) | 2.01 |
+
+HaloScope's mean gate accepted the initial answer on all 12 tasks
+across MBPP, HumanEval, and Defects4J. Its remaining two hits came from
+HumanEval-Java. Defects4J had just 7 hits in 60 guided runs, all from
+HaloScope. The sum gate can assign higher scores to longer answers
+even when their average token uncertainty is low.
+
+The selection rule keeps the direct answer available, so each final
+gate score is at most its initial score. On Defects4J, Lookback Lens's
+mean gate lowered average token uncertainty from 0.8526 to 0.7505,
+missed its cutoff on all four tasks, and reduced line-level F1 from 0.9104 to
+0.8472. On HumanEval-Java, its mean gate lowered average uncertainty
+from 0.2263 to 0.1744. All 54 scored lines in that condition were
+unmatched, leaving PR-AUC unavailable. Unmatched lines can
+include valid rewrites. Functional checks covered the eight Python
+tasks, where the best guided pass count tied direct generation at
+3 of 8. [Notebook 7 output tables](experiments/07_agent_threshold.ipynb#Held-out-results)
+
+## Earlier three-model agent pilot
+
+This pilot uses the line-guided review and candidate-selection workflows
+from Notebook 6. It uses two held-out tasks per benchmark and up to 48
+training and 16 validation examples per benchmark. Every model uses
+the same task split and fits fresh UQ Head and SAPLMA probes for 10 and 3
+epochs, respectively. Direct generation answers the task from scratch.
+The two agent workflows start from the benchmark's archived draft.
+Line-guided review flags the two highest-scoring lines before asking
+for a revision. Candidate selection requests up to three variants in
+one call and selects the one with the lowest maximum uncertainty.
+The token limits are 192 for direct generation and review, and 576 for
+candidate selection.
+
+Python passes come from archived assertions run in Docker. Line-level
+PR-AUC and F1 use reference-diff labels. F1 thresholds are set separately
+on each model and benchmark's validation split. Uncertainty delta is the
+change in maximum code-token score from the direct answer to the guided
+answer, scored by the same probe. The pilot ran sequentially on the
+detected RTX 4060 with 8 GB VRAM and 32 GB system RAM.
+
+The Llama run uses the public Llama 3.2 1B Instruct distribution from
+Unsloth. Its weight SHA-256 matches Meta's published file. Llama and
+DeepSeek Coder 1.3B Instruct ran in FP16. Qwen2.5 Coder 1.5B Instruct
+uses BF16 because its FP16 trace files contained non-finite features.
+The three checkpoints are pinned to their repository revisions.
+[Llama checkpoint](https://huggingface.co/unsloth/Llama-3.2-1B-Instruct),
+[DeepSeek checkpoint](https://huggingface.co/deepseek-ai/deepseek-coder-1.3b-instruct),
+[Qwen checkpoint](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct)
+
+### Python pass counts
+
+The same two tasks from MBPP and two from HumanEval are used across
+conditions and models. The direct baseline is shared by both probes.
+
+| Model | Probe | Direct | Line-guided review | Candidate selection |
+| --- | --- | ---: | ---: | ---: |
+| Llama 3.2 1B | UQ Head | 1/4 | 0/4 | 0/4 |
+| Llama 3.2 1B | SAPLMA | 1/4 | 0/4 | 0/4 |
+| DeepSeek Coder 1.3B | UQ Head | 1/4 | 1/4 | 1/4 |
+| DeepSeek Coder 1.3B | SAPLMA | 1/4 | 1/4 | 1/4 |
+| Qwen2.5 Coder 1.5B | UQ Head | 1/4 | 0/4 | 1/4 |
+| Qwen2.5 Coder 1.5B | SAPLMA | 1/4 | 0/4 | 1/4 |
+
+### Line-level uncertainty metrics
+
+Each cell gives macro PR-AUC and F1 across benchmarks. The PR-AUC
+average uses benchmarks with both line-label classes. Delta
+averages the paired differences in maximum token uncertainty.
+
+| Model | Probe | Direct PR-AUC / F1 | Review PR-AUC / F1 | Selection PR-AUC / F1 | Review delta | Selection delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Llama 3.2 1B | UQ Head | 0.9279 / 0.4375 | 0.9414 / 0.6954 | 0.9599 / 0.4016 | -0.0029 | +0.0004 |
+| Llama 3.2 1B | SAPLMA | 0.9250 / 0.4966 | 0.9345 / 0.5783 | 0.9513 / 0.4837 | +0.0095 | +0.0367 |
+| DeepSeek Coder 1.3B | UQ Head | 0.9900 / 0.5980 | 0.9805 / 0.5000 | 0.9796 / 0.4964 | +0.0110 | +0.0113 |
+| DeepSeek Coder 1.3B | SAPLMA | 0.9780 / 0.2708 | 0.9190 / 0.3667 | 0.9609 / 0.0000 | -0.0896 | -0.1923 |
+| Qwen2.5 Coder 1.5B | UQ Head | 0.9493 / 0.4976 | 0.9099 / 0.1667 | 0.9174 / 0.1667 | -0.1180 | -0.1218 |
+| Qwen2.5 Coder 1.5B | SAPLMA | 0.9076 / 0.3056 | 0.8952 / 0.5000 | 0.9057 / 0.5833 | +0.0121 | +0.0649 |
+
+Among the three small checkpoints, DeepSeek matched direct generation
+with both workflows, and Qwen matched it with candidate selection.
+DeepSeek with SAPLMA had the largest reduction in estimated uncertainty
+with candidate selection, at 0.1923, while retaining one Python pass.
+DeepSeek produced multiple complete candidates on six of eight tasks.
+Qwen did so on two tasks and Llama on one. When a run produced a single
+candidate, the probe had no alternative to rank against it.
+The four-case Python sample makes each pass worth 25 percentage points.
+
+Per-task results, scores, and training logs are saved under
+`E:\UGAR-models\agent-pilot-2026-11-20\results`.
+
+## All-method agent experiments
+
+Experiments 6 and 7 use UQ Head, SAPLMA, Lookback Lens, ICR Probe, and
+HaloScope. This run uses the same two held-out tasks on each benchmark
+for every checkpoint, with up to 24 training and 12 validation examples.
+The generation limit is 128 tokens for direct answers, review, and
+regeneration. Candidate selection allows 384 tokens for up to three
+variants. Archived Docker assertions cover four Python tasks per model.
+Each Python pass changes the pass rate by 25 percentage points in this pilot.
+
+| Model | Experiment 6 | Experiment 7 |
+| --- | --- | --- |
+| Llama 3.2 1B Instruct | [Review and selection](llama-3.2-1b-instruct_experiment6.md) | [Threshold regeneration](llama-3.2-1b-instruct_experiment7.md) |
+| DeepSeek Coder 1.3B Instruct | [Review and selection](deepseek-coder-1.3b-instruct_experiment6.md) | [Threshold regeneration](deepseek-coder-1.3b-instruct_experiment7.md) |
+| Qwen2.5 Coder 1.5B Instruct | [Review and selection](qwen2.5-coder-1.5b-instruct_experiment6.md) | [Threshold regeneration](qwen2.5-coder-1.5b-instruct_experiment7.md) |
+| Kimi-VL-A3B Instruct | [Review and selection](kimi-vl-a3b-instruct_experiment6.md) | [Threshold regeneration](kimi-vl-a3b-instruct_experiment7.md) |
+
+### Python correctness
+
+The best columns show the highest pass count across the five estimators.
+Threshold regeneration also compares three score aggregations.
+
+| Model | Direct | Plain review | Best line-guided review | Best candidate selection | Best threshold regeneration |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Llama 3.2 1B | 0/4 | 1/4 | 1/4 | 0/4 | 0/4 |
+| DeepSeek Coder 1.3B | 1/4 | 0/4 | 0/4 | 1/4 | 1/4 |
+| Qwen2.5 Coder 1.5B | 1/4 | 0/4 | 1/4 | 1/4 | 1/4 |
+| Kimi-VL-A3B | 1/4 | 1/4 | 1/4 | 2/4 | 1/4 |
+
+Kimi passed two of four Python tasks in candidate selection with every
+estimator, compared with one pass in direct generation. It produced one
+complete candidate on each Python task, so the change came from the candidate
+generation workflow. The estimators all selected the same answer.
+The best threshold gate tied direct generation on each model.
+
+Per-task results and the runner are under
+`E:\UGAR-models\all-methods-2026-11-29`.
