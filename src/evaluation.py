@@ -4,8 +4,10 @@ from difflib import SequenceMatcher
 from functools import cached_property, lru_cache, partial
 from hashlib import sha256
 from io import StringIO
+import os
 from pathlib import Path
 import re
+from shutil import which
 import subprocess
 from tempfile import NamedTemporaryFile
 import tokenize
@@ -16,8 +18,10 @@ from langsmith import tracing_context
 import numpy as np
 import torch
 from sklearn.metrics import (
+    accuracy_score,
     auc,
     average_precision_score,
+    confusion_matrix,
     f1_score,
     precision_recall_curve,
     precision_score,
@@ -25,12 +29,13 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from torch import Tensor
-from tqdm import tqdm
+from tqdm.auto import tqdm
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from datasets.benchmarks import (
     ARCHIVE_REVISION,
     CACHE,
+    DATA_DIR,
     Example,
     load_examples,
     split_examples,
@@ -57,7 +62,7 @@ from .methods import (
     UncertaintyEstimator,
     select_methods,
 )
-from .model_loader import ModelConfig, load_model
+from .model_loader import ModelConfig, agent_model, load_model, model_cache_dir
 from .traces import (
     MODEL_ID, MODEL_REVISION, TRACE_FEATURES, Trace, TransformersExtractor,
     normalize_features,
@@ -66,6 +71,7 @@ from .traces import (
 
 AGENT_METHODS = select_methods(("UQ Head", "SAPLMA"))
 DIRECT_MODEL = "Direct model"
+PYTHON_TEST_IMAGE = "python:3.11-slim"
 LEXEME = re.compile(
     r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|'
     r"'(?:\\.|[^'\\])*'|[\w$]+|[^\w\s]", re.DOTALL,
@@ -81,12 +87,14 @@ class LabeledTrace(TypedDict):
 class TraceStore:
     def __init__(
         self,
-        quantize: bool = True,
+        quantize: bool | None = None,
         *,
         model: ModelConfig | None = None,
         features: Collection[str] = TRACE_FEATURES,
     ) -> None:
-        self.model = model or ModelConfig(quantize=quantize)
+        self.model = model or (
+            agent_model() if quantize is None else ModelConfig(quantize=quantize)
+        )
         self.features = normalize_features(features)
         self.quantize = self.model.quantize
         root = (self.model.cache_dir or CACHE).expanduser().resolve()
@@ -115,7 +123,13 @@ class TraceStore:
 
     @cached_property
     def source_tokenizer(self) -> PreTrainedTokenizerFast:
-        return AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+        archive_tokenizer = DATA_DIR / "archive_tokenizer"
+        if (archive_tokenizer / "tokenizer.json").is_file():
+            return AutoTokenizer.from_pretrained(archive_tokenizer)
+        return AutoTokenizer.from_pretrained(
+            MODEL_ID, revision=MODEL_REVISION,
+            cache_dir=model_cache_dir(MODEL_ID, MODEL_REVISION),
+        )
 
     def replay_context(self, example: Example) -> str:
         if self.model.uses_archive_tokens:
@@ -131,6 +145,8 @@ class TraceStore:
                 result = torch.load(
                     candidate, weights_only=True, map_location="cpu"
                 )
+                if not self.features <= result["trace"].keys():
+                    continue
                 result["trace"] = {
                     key: value for key, value in result["trace"].items()
                     if key in self.features
@@ -165,7 +181,10 @@ class TraceStore:
         splits = split_examples(load_examples(benchmark), limits)
         result = {}
         for split, rows in splits.items():
-            progress = tqdm(rows, desc=f"{benchmark} {split}", leave=False)
+            progress = tqdm(
+                rows, desc=f"{benchmark} {split} traces",
+                unit="trace", leave=False,
+            )
             result[split] = [self.load(example) for example in progress]
         return result
 
@@ -213,22 +232,35 @@ def best_f1_threshold(labels: np.ndarray, scores: np.ndarray) -> float:
 
 def compute_metrics(
     labels: np.ndarray, scores: np.ndarray, threshold: float
-) -> dict[str, float]:
-    predictions = scores >= threshold
-    precision, recall, _ = precision_recall_curve(labels, scores)
+) -> dict[str, float | None]:
+    return {**binary_metrics(labels, scores, scores >= threshold), "threshold": threshold}
+
+
+def binary_metrics(
+    labels: np.ndarray, scores: np.ndarray, predictions: np.ndarray,
+) -> dict[str, float | None]:
+    two_classes = len(np.unique(labels)) == 2
+    pr_auc = None
+    if two_classes:
+        precision, recall, _ = precision_recall_curve(labels, scores)
+        pr_auc = float(auc(recall, precision))
+    tn, fp, fn, tp = confusion_matrix(labels, predictions, labels=[0, 1]).ravel()
     return {
         "n": int(len(labels)),
         "positives": int(labels.sum()),
-        "positive_rate": float(labels.mean()),
-        "pr_auc": float(auc(recall, precision)),
-        "average_precision": float(average_precision_score(labels, scores)),
-        "roc_auc": float(roc_auc_score(labels, scores)),
+        "positive_rate": float(labels.mean()) if labels.size else None,
+        "pr_auc": pr_auc,
+        "average_precision": (
+            float(average_precision_score(labels, scores)) if two_classes else None
+        ),
+        "roc_auc": float(roc_auc_score(labels, scores)) if two_classes else None,
         "precision": float(
             precision_score(labels, predictions, zero_division=0)
         ),
         "recall": float(recall_score(labels, predictions, zero_division=0)),
         "f1": float(f1_score(labels, predictions, zero_division=0)),
-        "threshold": threshold,
+        "accuracy": float(accuracy_score(labels, predictions)) if labels.size else None,
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
     }
 
 
@@ -257,7 +289,7 @@ def _fit_estimator(
 def evaluate(
     estimator: UncertaintyEstimator,
     splits: Mapping[str, Sequence[LabeledTrace]],
-) -> list[dict[str, str | float]]:
+) -> list[dict[str, str | float | None]]:
     _fit_estimator(estimator, splits["train"], splits["validation"])
     metrics = {}
     for split in ("validation", "test"):
@@ -281,14 +313,21 @@ def evaluate_methods(
     benchmark: str,
     methods: Sequence[str],
     limits: Mapping[str, int] | None = None,
-) -> list[dict[str, str | float]]:
+) -> list[dict[str, str | float | None]]:
     selected = select_methods(methods)
     splits = store.load_splits(benchmark, limits)
-    return [
-        {"benchmark": benchmark, "method": name, **row}
-        for name, factory in selected.items()
-        for row in evaluate(factory(), splits)
-    ]
+    results = []
+    progress = tqdm(
+        selected.items(), desc=f"{benchmark} detectors",
+        unit="probe", leave=False,
+    )
+    for name, factory in progress:
+        progress.set_postfix(probe=name)
+        results.extend(
+            {"benchmark": benchmark, "method": name, **row}
+            for row in evaluate(factory(), splits)
+        )
+    return results
 
 
 def code_tokens(code: str, benchmark: str) -> list[str]:
@@ -310,31 +349,74 @@ def code_tokens(code: str, benchmark: str) -> list[str]:
     ]
 
 
+@lru_cache(maxsize=1)
+def _python_test_rootfs() -> Path | None:
+    if which("docker"):
+        try:
+            result = subprocess.run(
+                ["docker", "image", "inspect", PYTHON_TEST_IMAGE],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            if result.returncode == 0:
+                return None
+    rootfs = Path(os.environ.get(
+        "UGAR_PYTHON_ROOTFS", str(CACHE / "python311-image"),
+    )).expanduser().resolve()
+    if which("bwrap") and (rootfs / "usr/local/bin/python3.11").is_file():
+        return rootfs
+    raise RuntimeError(
+        f"Python benchmark checks need Docker with {PYTHON_TEST_IMAGE} or "
+        "Bubblewrap with a Python 3.11 root filesystem in UGAR_PYTHON_ROOTFS."
+    )
+
+
 @lru_cache(maxsize=256)
 def passes_python_tests(code: str, tests: str) -> bool:
-    container = f"ugar-agent-{uuid4().hex}"
+    rootfs = _python_test_rootfs()
     marker = uuid4().hex
     script = f"{code}\n\n{tests}\nprint({marker!r})\n"
-    command = [
-        "docker", "run", "--rm", "--pull=never", "--name", container,
-        "--network=none", "--read-only", "--cap-drop=ALL",
-        "--security-opt=no-new-privileges", "--pids-limit=64",
-        "--memory=128m", "--cpus=1", "--user=65534:65534", "-i",
-        "python:3.11-slim", "python", "-I", "-",
-    ]
+    if rootfs is None:
+        container = f"ugar-agent-{uuid4().hex}"
+        command = [
+            "docker", "run", "--rm", "--pull=never", "--name", container,
+            "--network=none", "--read-only", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--pids-limit=64",
+            "--memory=128m", "--cpus=1", "--user=65534:65534", "-i",
+            PYTHON_TEST_IMAGE, "python", "-I", "-",
+        ]
+    else:
+        cpu = str(min(os.sched_getaffinity(0)))
+        command = [
+            "bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
+            "--die-with-parent", "--new-session", "--uid", "65534",
+            "--gid", "65534", "--ro-bind", str(rootfs), "/", "--proc", "/proc",
+            "--dev", "/dev", "--chdir", "/", "--clearenv",
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "LC_ALL", "C.UTF-8", "/usr/bin/taskset", "-c", cpu,
+            "/usr/bin/prlimit", "--as=134217728", "--cpu=10", "--nproc=64",
+            "--fsize=65536", "--", "/usr/local/bin/python3.11", "-I", "-",
+        ]
     try:
         result = subprocess.run(
             command, input=script, capture_output=True, encoding="utf-8",
             errors="replace", timeout=20,
         )
     except subprocess.TimeoutExpired:
-        subprocess.run(
-            ["docker", "rm", "-f", container], capture_output=True,
-            timeout=20, check=False,
-        )
+        if rootfs is None:
+            subprocess.run(
+                ["docker", "rm", "-f", container], capture_output=True,
+                timeout=20, check=False,
+            )
         return False
-    if result.returncode in (125, 126, 127):
-        raise RuntimeError(result.stderr.strip() or "Docker could not run tests.")
+    if result.returncode in (125, 126, 127) or result.stderr.startswith((
+        "docker:", "Error response from daemon:", "Cannot connect to the Docker daemon",
+        "failed to connect to the docker API",
+        "bwrap:", "taskset:", "prlimit:",
+    )):
+        raise RuntimeError(result.stderr.strip() or "Python test runner failed.")
     return result.returncode == 0 and marker in result.stdout.splitlines()
 
 
@@ -366,10 +448,19 @@ def run_benchmark(
         ))
 
     examples, cases = repair_cases(benchmark, limit, eligible=eligible)
-    train = [store.load(example) for example in examples]
+    train = [
+        store.load(example)
+        for example in tqdm(
+            examples, desc=f"{benchmark} train traces", unit="trace", leave=False,
+        )
+    ]
+    originals = split_examples(load_examples(benchmark))["validation"]
     validation = [
         store.load(example)
-        for example in split_examples(load_examples(benchmark))["validation"]
+        for example in tqdm(
+            originals, desc=f"{benchmark} validation traces",
+            unit="trace", leave=False,
+        )
     ]
     estimators = {
         name: factory(epochs=epochs) if issubclass(factory, EpochEstimator)
@@ -377,7 +468,11 @@ def run_benchmark(
         for name, factory in selected.items()
     }
     thresholds = {}
-    for name, estimator in estimators.items():
+    fitting = tqdm(
+        estimators.items(), desc=f"{benchmark} fit probes", unit="probe", leave=False,
+    )
+    for name, estimator in fitting:
+        fitting.set_postfix(probe=name)
         _fit_estimator(estimator, train, validation)
         if uncertainty_results is not None:
             scores = estimator.predict_uncertainty(
@@ -400,8 +495,11 @@ def run_benchmark(
 
     plain_agent = create_agent(generate)
     results = []
-    for case in tqdm(cases, desc=benchmark, leave=False):
+    stage = "review" if max_candidates is None else "candidate selection"
+    tasks = tqdm(cases, desc=f"{benchmark} {stage}", unit="task", leave=False)
+    for case in tasks:
         example = case.draft
+        tasks.set_postfix(task=example.task_id)
         outputs: dict[str, str] = {}
         reference = code_tokens(extract_code(case.reference), benchmark)
         checks = tests.get(example.idx)
@@ -446,23 +544,28 @@ def run_benchmark(
         )
         with tracing_context(enabled=False):
             if uncertainty_results is not None:
+                tasks.set_postfix(task=example.task_id, condition=DIRECT_MODEL)
                 direct = store.extractor.generate(
                     example.question, max_new_tokens=max_new_tokens
                 )
                 measure(DIRECT_MODEL, direct)
             if max_candidates is None:
                 measure("Archived draft", example.reply)
+                tasks.set_postfix(task=example.task_id, condition="Plain review")
                 plain = plain_agent.invoke(initial)
                 measure("Plain review", plain["draft"], plain["history"][0])
                 original = store.load(example)
                 line_ids = original["lines"].tolist()
                 for name, estimator in estimators.items():
+                    tasks.set_postfix(task=example.task_id, condition=name)
                     scores, = estimator.predict_uncertainty([original["trace"]])
                     score = partial(rank_lines, scores=scores, line_ids=line_ids)
                     revised = create_agent(generate, score).invoke(initial)
                     measure(name, revised["draft"], revised["history"][0])
             else:
                 for name, estimator in estimators.items():
+                    tasks.set_postfix(task=example.task_id, condition=name)
+
                     def candidate_score(reply: str) -> float:
                         trace, lines = predict(reply)
                         scores, = estimator.predict_uncertainty([trace])
@@ -478,6 +581,7 @@ def run_benchmark(
                     measure(name, selected["draft"], selection=selected)
 
         if uncertainty_results is not None:
+            tasks.set_postfix(task=example.task_id, condition="Line metrics")
             for name, estimator in estimators.items():
                 baseline = _score_agent_reply(
                     outputs[DIRECT_MODEL], case.reference, predict, estimator
@@ -505,24 +609,28 @@ def run_benchmark(
     return results
 
 
+def reply_code_lines(reply: str, offsets: Sequence[tuple[int, int]]) -> Tensor:
+    block = code_block(reply)
+    start, stop = block.span("code") if block else (0, len(reply))
+    lines = []
+    for left, right in offsets:
+        left, right = max(start, left), min(stop, right)
+        text = reply[left:right].lstrip()
+        anchor = right - len(text)
+        lines.append(reply.count("\n", start, anchor) if text else -1)
+    return torch.tensor(lines, dtype=torch.long)
+
+
 def _reply_trace(
     extractor: TransformersExtractor, context: str, reply: str
 ) -> tuple[Trace, Tensor]:
-    block = code_block(reply)
-    start, stop = block.span("code") if block else (0, len(reply))
     tokenizer = extractor.tokenizer
     prefix = tokenizer.encode(context, add_special_tokens=False)
     suffix = tokenizer(
         reply, add_special_tokens=False, return_offsets_mapping=True
     )
-    lines = []
-    for left, right in suffix["offset_mapping"]:
-        left, right = max(start, left), min(stop, right)
-        text = reply[left:right].lstrip()
-        anchor = right - len(text)
-        lines.append(reply.count("\n", start, anchor) if text else -1)
     trace = extractor.extract_ids(prefix + suffix["input_ids"], len(prefix))
-    return trace, torch.tensor(lines, dtype=torch.long)
+    return trace, reply_code_lines(reply, suffix["offset_mapping"])
 
 
 def _score_agent_reply(

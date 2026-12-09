@@ -2,16 +2,17 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from shutil import copyfileobj
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING
 from urllib.request import urlopen
 from zipfile import ZipFile
 
 import numpy as np
-from pyarrow import ipc
+from pyarrow import Table, ipc
 from sklearn.model_selection import StratifiedGroupKFold, train_test_split
 
 if TYPE_CHECKING:
@@ -23,6 +24,9 @@ ARCHIVE_URL = (
     f"{ARCHIVE_REVISION}/datasets.zip"
 )
 CACHE = Path.home() / ".cache" / "ugar"
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+ARCHIVE_DIR = DATA_DIR / "archive" / ARCHIVE_REVISION[:7]
+ARCHIVE_DATASET = "line_diff_l38b_instruct_dataset"
 DATASETS = ("mbpp", "humaneval", "humaneval_java", "defects4j")
 SPLITS = ("train", "validation", "test")
 PILOT_LIMITS = {"train": 48, "validation": 16, "test": 24}
@@ -95,51 +99,70 @@ class Example:
         )
 
 
-def archive_path() -> Path:
-    path = CACHE / f"{ARCHIVE_REVISION[:7]}-datasets.zip"
-    if path.exists():
-        return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with urlopen(ARCHIVE_URL, timeout=120) as response:
-        content = response.read()
-    with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        temp.write(content)
-    Path(temp.name).replace(path)
-    return path
+def archive_directory() -> Path:
+    if ARCHIVE_DIR.is_dir():
+        return ARCHIVE_DIR
+
+    filename = f"{ARCHIVE_REVISION[:7]}-datasets.zip"
+    legacy = (Path(__file__).with_name(filename), CACHE / filename)
+    source = next((path for path in legacy if path.is_file()), None)
+    ARCHIVE_DIR.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=ARCHIVE_DIR.parent) as directory:
+        if source is None:
+            with TemporaryFile() as download, urlopen(
+                ARCHIVE_URL, timeout=120,
+            ) as response:
+                copyfileobj(response, download)
+                with ZipFile(download) as archive:
+                    archive.extractall(directory)
+        else:
+            with ZipFile(source) as archive:
+                archive.extractall(directory)
+
+        content = Path(directory) / "Datasets" / "data"
+        if not (content / ARCHIVE_DATASET / "dataset_dict.json").is_file():
+            raise ValueError("The download is missing the expected dataset.")
+        try:
+            content.rename(ARCHIVE_DIR)
+        except OSError:
+            if not ARCHIVE_DIR.is_dir():
+                raise
+    return ARCHIVE_DIR
+
+
+def archive_tables() -> Iterator[Table]:
+    root = archive_directory() / ARCHIVE_DATASET
+    for split in ("train", "val", "test"):
+        path = root / split / "data-00000-of-00001.arrow"
+        with path.open("rb") as source:
+            table = ipc.open_stream(source).read_all()
+        yield table
 
 
 def load_examples(benchmark: str) -> list[Example]:
     if benchmark not in DATASETS:
         raise ValueError(f"Unknown benchmark {benchmark!r}.")
+    fields = [
+        "idx", "dataset", "task_id", "question", "reply",
+        "templated_question", "input_ids", "uncertainty_labels", "hallucinated",
+    ]
     rows = []
-    root = "Datasets/data/line_diff_l38b_instruct_dataset"
-    with ZipFile(archive_path()) as archive:
-        for split in ("train", "val", "test"):
-            member = f"{root}/{split}/data-00000-of-00001.arrow"
-            with archive.open(member) as source:
-                table = ipc.open_stream(source).read_all()
-            table = table.select(
-                [
-                    "idx", "dataset", "task_id", "question", "reply",
-                    "templated_question", "input_ids", "uncertainty_labels",
-                    "hallucinated",
-                ]
-            )
-            for row in table.to_pylist():
-                if row["dataset"] == benchmark:
-                    rows.append(
-                        Example(
-                            row["idx"],
-                            row["dataset"],
-                            str(row["task_id"]),
-                            row["question"],
-                            row["reply"],
-                            row["templated_question"],
-                            row["input_ids"],
-                            row["uncertainty_labels"],
-                            row["hallucinated"],
-                        )
+    for table in archive_tables():
+        for row in table.select(fields).to_pylist():
+            if row["dataset"] == benchmark:
+                rows.append(
+                    Example(
+                        row["idx"],
+                        row["dataset"],
+                        str(row["task_id"]),
+                        row["question"],
+                        row["reply"],
+                        row["templated_question"],
+                        row["input_ids"],
+                        row["uncertainty_labels"],
+                        row["hallucinated"],
                     )
+                )
     return rows
 
 

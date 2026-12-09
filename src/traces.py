@@ -19,14 +19,16 @@ MODEL_REVISION = "0e9e39f249a16976918f6564b8830bc894c89659"
 MAX_EAGER_TOKENS = 1024
 ATTENTION_FEATURES = frozenset({"lookback", "recent_attention", "icr"})
 TRACE_FEATURES = ATTENTION_FEATURES | {"saplma", "haloscope"}
+OPTIONAL_TRACE_FEATURES = frozenset({"prediction_hidden"})
 CHUNKED_MODELS = {"llama", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe"}
 type Trace = dict[str, Tensor]
 
 
 def normalize_features(features: Collection[str]) -> frozenset[str]:
     selected = frozenset(features)
-    if not selected or selected - TRACE_FEATURES:
-        raise ValueError(f"Select features from {sorted(TRACE_FEATURES)}.")
+    available = TRACE_FEATURES | OPTIONAL_TRACE_FEATURES
+    if not selected or selected - available:
+        raise ValueError(f"Select features from {sorted(available)}.")
     return selected
 
 
@@ -140,11 +142,15 @@ class TransformersExtractor:
 
     @classmethod
     def from_pretrained(
-        cls, model_id: str = MODEL_ID, quantize: bool = True
+        cls, model_id: str | None = None, quantize: bool | None = None
     ) -> "TransformersExtractor":
-        from .model_loader import ModelConfig, load_model
+        from .model_loader import DEEPSEEK_MODEL_ID, ModelConfig, agent_model, load_model
 
-        return load_model(ModelConfig(model_id, quantize=quantize))
+        if model_id is None and quantize is None:
+            return load_model(agent_model())
+        return load_model(ModelConfig(
+            model_id or DEEPSEEK_MODEL_ID, quantize=bool(quantize),
+        ))
 
     def feature_dim(self) -> int:
         return self.model.config.hidden_size
@@ -281,6 +287,12 @@ class TransformersExtractor:
                 hidden["saplma"] = after[prompt_length:].to(
                     "cpu", hidden_dtype
                 )
+            if (
+                "prediction_hidden" in self.features and index == self.saplma_layer
+            ):
+                hidden["prediction_hidden"] = after[prompt_end:-1].to(
+                    "cpu", hidden_dtype,
+                )
             if "haloscope" in self.features and index == self.haloscope_layer:
                 hidden["haloscope"] = after[prompt_length:].to(
                     "cpu", hidden_dtype
@@ -300,7 +312,8 @@ class TransformersExtractor:
                 self.model.set_attn_implementation("ugar_chunked_eager")
                 options["trace_start"] = prompt_end
             hidden_layers = {
-                self.saplma_layer if "saplma" in self.features else -1,
+                self.saplma_layer
+                if self.features & {"saplma", "prediction_hidden"} else -1,
                 self.haloscope_layer if "haloscope" in self.features else -1,
             }
             for index, layer in enumerate(self.layers):

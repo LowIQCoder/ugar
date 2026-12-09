@@ -42,8 +42,6 @@ Agent loop implemented in src/agent_loop.py. General pipeline is the following:
 
 1. User is stopid respond coherently in simple, clear words.
 2. Keep the project clean.
-3. Ask the user before you make a new file, copy file, remove file or perform any other change that will significantly change projects structure.
-4. If a new feature needs changes to old files - copy the old files and change only the copies.
 5. When you add a new feature, make smoke tests for it. Run them. Check that the feature works and the tests pass. Also new feature should not break already existing tests.
 6. You can freely make new tests, but you can change a test only if the user approves.
 7. When running code, always use `.venv` python venv environment.

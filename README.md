@@ -5,17 +5,39 @@ agents.
 
 ## Experiments
 
-- [Results and interpretation](RESULTS.md)
-- [Setup and notebook index](experiments/README)
+- [Reference-aligned detection and repair](experiments/08_reference_pipeline.ipynb)
+- [DeepSeek line-uncertainty results](results/RESULTS_DEEPSEEK_LINES.md)
+- [Setup and notebook index](experiments/README.md)
+- [Historical results](results/RESULTS.md)
 
-Use Python 3.12-3.14 in the project's `.venv` and select the
-**Python (UGAR)** kernel. The default configuration uses an NVIDIA GPU
-and 4-bit Llama 3.1 8B Instruct through Hugging Face Transformers.
-Both agent notebooks run all five uncertainty methods by default. You
-can choose a model and a method subset in their setup cells. The shared
-loader supports Llama, Qwen3-30B-A3B Q4_K_M, and compatible Hugging
-Face checkpoints. [Per-model agent reports](RESULTS.md#all-method-agent-experiments)
-[Choose a model and methods](experiments/README#choose-a-model-and-methods)
+The experiments use DeepSeek Coder 1.3B Instruct. Use the project's
+`.venv` and select the **Python (UGAR)** notebook kernel.
+
+The reference-aligned pipeline trains a token → line → sample cascade on
+archived DeepSeek traces, calibrates it on validation data, and measures
+defect detection on held-out annotated replies. Its repair benchmark
+uses fresh DeepSeek drafts for MBPP and HumanEval. It compares direct
+generation, plain repair, line-guided repair, and line-guided repair with
+a sample-level gate. Each repair condition starts from the same draft.
+
+```bash
+.venv/bin/python -m experiments.reference_pipeline
+```
+
+The [experiment guide](experiments/README.md#reference-aligned-detection-and-repair)
+covers dataset selection, metrics, and output files.
+
+The same pipeline can test line scores as a trigger for review, a way to
+choose between a line edit and a rewrite, a rollback rule, or a way to
+select the final draft. [Line-score variants](experiments/README.md#line-score-repair-variants)
+
+The numeric line-uncertainty experiment compares plain review, ranked line
+hints, and the same hints with numeric uncertainty. Run it from the
+repository root.
+
+```bash
+.venv/bin/python -m experiments.line_uncertainty
+```
 
 The review and candidate-selection experiments compare selected estimators
 with direct generation from the same model. They report line-level PR-AUC,
@@ -60,10 +82,10 @@ flowchart TD
 
 ## Train and run a loop from scratch
 
-1. Follow the [environment setup](experiments/README#setup). Run the
+1. Follow the [environment setup](experiments/README.md#setup). Run the
    examples below from the repository root with the project's `.venv`.
-   Docker is needed for the Python benchmark checks in
-   [notebook 6](experiments/06_agent_loop.ipynb).
+   The Python checks in notebook 6 run in isolation.
+   [Python benchmark checks](experiments/README.md#python-benchmark-checks)
 2. Load training examples and fit a probe once. This example uses the
    MBPP pilot split. To use UQ Head, import and instantiate
    `UncertaintyQuantificationHead` in place of `SAPLMA`.
@@ -73,7 +95,7 @@ flowchart TD
    from src.evaluation import TraceStore
    from src.methods import SAPLMA
 
-   store = TraceStore(quantize=True)
+   store = TraceStore()
    splits = split_examples(load_examples("mbpp"), PILOT_LIMITS)
    rows = [store.load(example) for example in splits["train"]]
    validation = [store.load(example) for example in splits["validation"]]
@@ -155,22 +177,20 @@ flowchart TD
 ## Project structure
 
 ```text
-datasets/
-├── benchmarks.py       Dataset loading and task splits
-└── repair.py           Repair cases and archived assertions
+data/
+├── archive/4681508/    Extracted CodeHallucinationDetection data
+├── archive_tokenizer/  Tokenizer for the archived labels
+└── official/           Uncompressed MBPP and HumanEval Parquet files
+datasets/               Dataset loading, splits, and repair cases
 experiments/
-├── data_*.ipynb        Dataset examples and split counts
-├── 01–05 notebooks     One executed notebook per estimator
-├── 06_agent_loop.ipynb       Model-configurable review and candidate selection
-├── 07_agent_threshold.ipynb  Model-configurable threshold-guided regeneration
-├── test.ipynb          Original model-loading notebook
-└── README              Setup and experiment settings
-src/
-├── model_loader.py     Model loading and checkpoint configuration
-├── traces.py           Transformers feature extraction
-├── methods.py          Five estimators with a shared interface
-├── evaluation.py       Trace caching, benchmark execution, and grading
-└── agent_loop.py       LangGraph review and revision
+├── dataset_notebooks/  Dataset examples and split summaries
+├── README.md           Setup and experiment settings
+└── 01–08 notebooks and command-line runners
+models/                 Local model weights
+results/                Completed experiment reports
+src/                    Model, estimators, agent loop, and grading
+tests/                  Unit tests
+.venv/                  Local Python environment
 requirements.txt        Python dependencies
 ```
 

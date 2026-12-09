@@ -10,6 +10,7 @@ from sklearn.metrics import auc, precision_recall_curve, roc_auc_score
 from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
+from tqdm.auto import tqdm
 
 from .traces import Trace
 
@@ -178,7 +179,11 @@ class _MLPProbe(EpochEstimator):
             self.model = nn.Sequential(*layers, nn.Linear(widths[-1], 1))
             optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-3)
             loss_fn = nn.BCEWithLogitsLoss()
-            for epoch in range(1, self.epochs + 1):
+            progress = tqdm(
+                range(1, self.epochs + 1), desc=type(self).__name__,
+                unit="epoch", leave=False,
+            )
+            for epoch in progress:
                 self.model.train()
                 loss_sum = 0.0
                 for batch in torch.randperm(len(features)).split(256):
@@ -188,7 +193,9 @@ class _MLPProbe(EpochEstimator):
                     loss.backward()
                     optimizer.step()
                     loss_sum += loss.item() * len(batch)
-                self._record_epoch(epoch, loss_sum / len(features), validation)
+                train_loss = loss_sum / len(features)
+                self._record_epoch(epoch, train_loss, validation)
+                progress.set_postfix(loss=f"{train_loss:.4f}", refresh=False)
         self.model.eval()
         return self
 
@@ -313,7 +320,11 @@ class UncertaintyQuantificationHead(EpochEstimator):
             self.model = _TokenHead(features[0].shape[1], width=64)
             optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-3)
             loss_fn = nn.BCEWithLogitsLoss()
-            for epoch in range(1, self.epochs + 1):
+            progress = tqdm(
+                range(1, self.epochs + 1), desc=type(self).__name__,
+                unit="epoch", leave=False,
+            )
+            for epoch in progress:
                 self.model.train()
                 loss_sum = 0.0
                 for batch in torch.randperm(len(features)).split(8):
@@ -337,6 +348,7 @@ class UncertaintyQuantificationHead(EpochEstimator):
                         loss_sum += loss.item() * actual.numel()
                 train_loss = loss_sum / labeled_targets.numel()
                 self._record_epoch(epoch, train_loss, validation)
+                progress.set_postfix(loss=f"{train_loss:.4f}", refresh=False)
         self.model.eval()
         return self
 

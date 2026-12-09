@@ -1,5 +1,11 @@
 # Experiment results
 
+The completed DeepSeek pilot compares numeric line scores with ranked line
+hints and plain review. [DeepSeek line-uncertainty results](RESULTS_DEEPSEEK_LINES.md)
+
+The reference-aligned pipeline writes a separate report when run.
+[Pipeline and metrics](../experiments/README.md#reference-aligned-detection-and-repair)
+
 ## Five-epoch detector baseline
 
 SAPLMA had the highest line-level PR-AUC on MBPP, HumanEval, and
@@ -58,8 +64,8 @@ Training and validation loss are mean
 binary cross-entropy over labeled tokens. The AUC columns measure
 validation token ranking and held-out line ranking. The estimator
 notebooks show the histories for their current epoch settings.
-[UQ Head](experiments/02_uq_head.ipynb),
-[ICR Probe](experiments/03_icr_probe.ipynb), [SAPLMA](experiments/04_saplma.ipynb)
+[UQ Head](../experiments/02_uq_head.ipynb),
+[ICR Probe](../experiments/03_icr_probe.ipynb), [SAPLMA](../experiments/04_saplma.ipynb)
 
 | Estimator | Benchmark | Train loss | Validation loss | Validation token PR-AUC | Validation token ROC-AUC | Test line PR-AUC |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -90,7 +96,7 @@ The direct model received the original task and generated one answer.
 SAPLMA trained for 3 epochs and UQ Head for 10. Each estimator put up to
 two lines ranked by token uncertainty into the review prompt. The
 plain-review control used the same generation budget.
-[Executed agent notebook](experiments/06_agent_loop.ipynb)
+[Executed agent notebook](../experiments/06_agent_loop.ipynb)
 
 | Review condition | MBPP passed | HumanEval passed | HumanEval-Java similarity | Defects4J similarity |
 | --- | ---: | ---: | ---: | ---: |
@@ -139,7 +145,7 @@ code variants in one call. SAPLMA and UQ Head scored the same pool
 independently and each selected the variant with the lowest maximum
 token defect score. Both approaches trained SAPLMA for 3 epochs and
 UQ Head for 10. Candidate selection had a 768-token generation cap.
-Line-guided review had a 256-token cap. [Notebook comparison](experiments/06_agent_loop.ipynb)
+Line-guided review had a 256-token cap. [Notebook comparison](../experiments/06_agent_loop.ipynb)
 
 | Estimator | Python passes, review | Python passes, selection | HumanEval-Java similarity, review → selection | Defects4J similarity, review → selection |
 | --- | ---: | ---: | ---: | ---: |
@@ -159,7 +165,7 @@ and F1 use nonblank output lines, with unmatched lines labeled positive
 by a diff against the reference. The F1 threshold is selected on the
 archived validation split. Each delta averages four paired differences
 in maximum code-token score, guided minus direct. Negative values
-indicate lower estimated uncertainty. [Agent evaluation protocol](experiments/README#agent-evaluation)
+indicate lower estimated uncertainty. [Agent evaluation protocol](../experiments/README.md#agent-evaluation)
 
 | Benchmark | Estimator | Direct PR-AUC / F1 | Review PR-AUC / F1 | Selection PR-AUC / F1 | Review delta | Selection delta |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -183,7 +189,7 @@ tasks, the same count as direct generation.
 Notebook 7 starts every condition with the direct-model answer. All five
 estimators test separate mean, sum, and max thresholds calibrated on
 canonical validation answers. Each condition can make up to three
-attempts, including the direct answer. [Executed threshold experiment](experiments/07_agent_threshold.ipynb)
+attempts, including the direct answer. [Executed threshold experiment](../experiments/07_agent_threshold.ipynb)
 
 | Method | Gate | Mean attempts | Threshold hits | MBPP passes | HumanEval passes |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -240,7 +246,7 @@ from 0.2263 to 0.1744. All 54 scored lines in that condition were
 unmatched, leaving PR-AUC unavailable. Unmatched lines can
 include valid rewrites. Functional checks covered the eight Python
 tasks, where the best guided pass count tied direct generation at
-3 of 8. [Notebook 7 output tables](experiments/07_agent_threshold.ipynb#Held-out-results)
+3 of 8. [Notebook 7 output tables](../experiments/07_agent_threshold.ipynb#Held-out-results)
 
 ## Earlier three-model agent pilot
 
@@ -322,13 +328,6 @@ The generation limit is 128 tokens for direct answers, review, and
 regeneration. Candidate selection allows 384 tokens for up to three
 variants. Archived Docker assertions cover four Python tasks per model.
 Each Python pass changes the pass rate by 25 percentage points in this pilot.
-
-| Model | Experiment 6 | Experiment 7 |
-| --- | --- | --- |
-| Llama 3.2 1B Instruct | [Review and selection](llama-3.2-1b-instruct_experiment6.md) | [Threshold regeneration](llama-3.2-1b-instruct_experiment7.md) |
-| DeepSeek Coder 1.3B Instruct | [Review and selection](deepseek-coder-1.3b-instruct_experiment6.md) | [Threshold regeneration](deepseek-coder-1.3b-instruct_experiment7.md) |
-| Qwen2.5 Coder 1.5B Instruct | [Review and selection](qwen2.5-coder-1.5b-instruct_experiment6.md) | [Threshold regeneration](qwen2.5-coder-1.5b-instruct_experiment7.md) |
-| Kimi-VL-A3B Instruct | [Review and selection](kimi-vl-a3b-instruct_experiment6.md) | [Threshold regeneration](kimi-vl-a3b-instruct_experiment7.md) |
 
 ### Python correctness
 

@@ -8,7 +8,11 @@ from shutil import disk_usage
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+from huggingface_hub import try_to_load_from_cache
 import torch
+from torch import nn
+from torch.ao.nn.quantized.dynamic import Linear
+from torch.ao.quantization import per_channel_dynamic_qconfig
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
@@ -24,6 +28,27 @@ from .traces import (
 if TYPE_CHECKING:
     from gguf import GGUFReader
 
+PROJECT_MODEL_CACHE = Path(__file__).resolve().parents[1] / "models" / "hub"
+DEEPSEEK_MODEL_ID = "deepseek-ai/deepseek-coder-1.3b-instruct"
+DEEPSEEK_REVISION = "e063262dac8366fc1f28a4da0ff3c50ea66259ca"
+
+
+def model_cache_dir(model_id: str, revision: str | None = None) -> Path | None:
+    if Path(model_id).is_dir():
+        return None
+    for cache in (PROJECT_MODEL_CACHE, None):
+        config = try_to_load_from_cache(
+            model_id, "config.json", revision=revision, cache_dir=cache,
+        )
+        if isinstance(config, str):
+            return cache
+    if any(
+        name in os.environ
+        for name in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE")
+    ):
+        return None
+    return PROJECT_MODEL_CACHE
+
 
 @dataclass(frozen=True)
 class GGUFCheckpoint:
@@ -36,7 +61,7 @@ class GGUFCheckpoint:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    model_id: str = MODEL_ID
+    model_id: str = DEEPSEEK_MODEL_ID
     revision: str | None = None
     quantize: bool = False
     cache_dir: Path | None = None
@@ -45,11 +70,12 @@ class ModelConfig:
     enable_thinking: bool | None = None
     gguf: GGUFCheckpoint | None = None
     dtype: torch.dtype | None = None
+    cpu_int8: bool = False
 
     @property
     def checkpoint_revision(self) -> str | None:
-        default = MODEL_REVISION if self.model_id == MODEL_ID else None
-        return self.revision or default
+        defaults = {DEEPSEEK_MODEL_ID: DEEPSEEK_REVISION, MODEL_ID: MODEL_REVISION}
+        return self.revision or defaults.get(self.model_id)
 
     @property
     def uses_archive_tokens(self) -> bool:
@@ -68,6 +94,8 @@ class ModelConfig:
 
     @property
     def precision(self) -> str:
+        if self.cpu_int8:
+            return "dynamic-int8-onednn"
         dtype = str(self.inference_dtype).removeprefix("torch.")
         name = {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}
         scalar = name.get(dtype, dtype)
@@ -78,29 +106,13 @@ class ModelConfig:
         return scalar
 
 
-def qwen_cache_dir() -> Path:
-    if "QWEN_CACHE_DIR" in os.environ:
-        return Path(os.environ["QWEN_CACHE_DIR"])
-    if os.name == "nt" and Path("E:/").is_dir():
-        return Path("E:/UGAR-models")
-    return Path.home() / ".cache" / "ugar" / "qwen"
-
-
-def qwen_model(cache_dir: Path | None = None) -> ModelConfig:
-    memory: dict[int | str, str] = {"cpu": "12GiB"}
+def agent_model() -> ModelConfig:
     if torch.cuda.is_available():
-        memory[0] = "5GiB"
+        return ModelConfig(quantize=True)
+    if "onednn" not in torch.backends.quantized.supported_engines:
+        return ModelConfig(device_map={"": "cpu"})
     return ModelConfig(
-        "Qwen/Qwen3-30B-A3B",
-        revision="ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
-        cache_dir=cache_dir or qwen_cache_dir(),
-        max_memory=memory,
-        enable_thinking=False,
-        gguf=GGUFCheckpoint(
-            "Qwen/Qwen3-30B-A3B-GGUF", "Qwen3-30B-A3B-Q4_K_M.gguf",
-            "e4d4bafdfb96a411a163846265362aceb0b9c63a",
-            download_bytes=19_000_000_000, conversion_bytes=64_000_000_000,
-        ),
+        device_map={"": "cpu"}, dtype=torch.bfloat16, cpu_int8=True,
     )
 
 
@@ -112,6 +124,8 @@ def load_model(
     features = normalize_features(features)
     if config.quantize and config.gguf is not None:
         raise ValueError("Choose NF4 or GGUF for the model checkpoint.")
+    if config.cpu_int8 and (config.quantize or config.gguf is not None):
+        raise ValueError("Choose dynamic CPU INT8 alone.")
     if config.quantize and not torch.cuda.is_available():
         raise RuntimeError("Use quantize=False for CPU inference.")
     revision = config.checkpoint_revision
@@ -120,7 +134,10 @@ def load_model(
         cache_dir = cache_dir.expanduser().resolve()
     if config.gguf is not None and cache_dir is None:
         raise ValueError("Set cache_dir for the GGUF checkpoint.")
-    hub = cache_dir / "hub" if cache_dir is not None else None
+    hub = (
+        cache_dir / "hub" if cache_dir is not None
+        else model_cache_dir(config.model_id, revision)
+    )
     download = {"revision": revision, "cache_dir": hub}
     options = {}
     if config.quantize:
@@ -139,15 +156,32 @@ def load_model(
     if not tokenizer.is_fast:
         raise ValueError("The model needs a fast tokenizer for token offsets.")
     model = AutoModelForCausalLM.from_pretrained(
-        checkpoint, device_map=config.device_map, max_memory=config.max_memory,
+        checkpoint,
+        device_map={"": "cpu"} if config.cpu_int8 else config.device_map,
+        max_memory=config.max_memory,
         dtype=config.inference_dtype,
         attn_implementation="eager",
         **model_options,
     )
+    if config.cpu_int8:
+        _quantize_cpu(model)
     return TransformersExtractor(
         tokenizer, model, features=features,
         enable_thinking=config.enable_thinking,
     )
+
+
+def _quantize_cpu(model: PreTrainedModel) -> None:
+    torch.backends.quantized.engine = "onednn"
+    names = [
+        name for name, layer in model.named_modules() if isinstance(layer, nn.Linear)
+    ]
+    for name in names:
+        layer = model.get_submodule(name).to(dtype=torch.float32)
+        layer.qconfig = per_channel_dynamic_qconfig
+        parent, _, attribute = name.rpartition(".")
+        setattr(model.get_submodule(parent), attribute, Linear.from_float(layer))
+    model.to(dtype=torch.float32)
 
 
 def _prepare_gguf(
